@@ -4,7 +4,7 @@ Whisper Powered .SRT Subtitle File Generator
 --------------------------------------------
 A quick and dirty, vibe-coded .srt maker with a few nifty features grown over time.  
 Buffers the audio/video file to a local .wav file at Whisper-native bitrate.  
-Samples 10 different spots in the audio to smartly detect the correct language.
+Samples 10 different spots in the audio to smartly detect the correct language.  
 You can override that detection, of course, and bilingual transcript/subs are supported.  
 To quell dreamt up transcripts, the audio is pre-screened for vocal sections with Silero.
 
