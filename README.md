@@ -9,13 +9,13 @@ The built-in readme lays it all out, and follows here:
 µSubs Adaptive Silicon Edition
 ----------------------------------------------------------------------------------------------------
 COMMAND LINE ARGUMENTS:
-  input_files        Paths to video/audio files for batch processing.
-  --cores [n/max]    Explicitly set CPU thread count (e.g., --cores 4).
-  --language [code] Force source language (e.g. --language ja).
-  --force-model [m] Override automatic selection.
-  --max               Alias for --cores max. Run at maximum threads.
-  --transcribe        Original language only ([file].srt).
-  --bilingual         English Top / Original Bottom ([file].srt).
+  input_files        Paths to video/audio files for batch processing.  
+  --cores [n/max]    Explicitly set CPU thread count (e.g., --cores 4).  
+  --language [code] Force source language (e.g. --language ja).  
+  --force-model [m] Override automatic selection.  
+  --max               Alias for --cores max. Run at maximum threads.  
+  --transcribe        Original language only ([file].srt).  
+  --bilingual         English Top / Original Bottom ([file].srt).  
   --quiet             Suppress per-line terminal output.
 
 WHISPER MODEL SELECTION TABLE:
