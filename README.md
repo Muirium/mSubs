@@ -10,9 +10,7 @@ The built-in readme lays it all out, and follows here:
 ----------------------------------------------------------------------------------------------------
 COMMAND LINE ARGUMENTS:
   input_files        Paths to video/audio files for batch processing.
-  
   --cores [n/max]    Explicitly set CPU thread count (e.g., --cores 4).
-  
   --language [code] Force source language (e.g. --language ja).
   --force-model [m] Override automatic selection.
   --max               Alias for --cores max. Run at maximum threads.
