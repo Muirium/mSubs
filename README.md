@@ -7,7 +7,6 @@ A quick and dirty, vibe-coded .srt maker with a few nifty features grown over ti
 The built-in readme lays it all out, and follows here:
 
 µSubs Adaptive Silicon Edition
-Hardware: M4 (12 physical cores) | Logic: 10 Threads
 ----------------------------------------------------------------------------------------------------
 COMMAND LINE ARGUMENTS:
   input_files        Paths to video/audio files for batch processing.
