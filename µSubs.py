@@ -9,6 +9,7 @@ import asyncio
 import warnings
 import re
 import numpy as np
+from queue import Queue
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, defaultdict
 from faster_whisper import WhisperModel
@@ -22,27 +23,88 @@ PUNCT_CACHE = {"instance": None}
 
 
 def get_silicon_specs(args):
+    """
+    Determine an appropriate CPU thread count for Whisper on Apple Silicon.
+
+    Strategy:
+      - Detect CPU brand string and number of physical cores.
+      - Classify M-series chips into performance tiers.
+      - Use a conservative default (total_cores - 2) for interactive use.
+      - Allow --cores N or --max to override.
+
+    This function is designed to work across M1, M2, M3, and M4 families,
+    including Pro/Max/Ultra variants.
+    """
+
     try:
-        brand = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"]).strip().decode()
-    except:
+        brand = subprocess.check_output(
+            ["sysctl", "-n", "machdep.cpu.brand_string"]
+        ).strip().decode()
+    except Exception:
         brand = "Generic Apple Silicon"
-    
+
+    try:
+        physical_cores = int(
+            subprocess.check_output(
+                ["sysctl", "-n", "hw.physicalcpu"]
+            ).strip().decode()
+        )
+    except Exception:
+        # Fallback if hw.physicalcpu is unavailable.
+        physical_cores = 8
+
+    # Classify the chip family based on the brand string.
+    # This is intentionally broad; exact SKU detection is not required.
+    is_m4 = "M4" in brand
+    is_m3 = "M3" in brand
+    is_m2 = "M2" in brand
+    is_m1 = "M1" in brand
+
+    # Default policy: use all physical cores minus 2 for interactive use.
+    # This leaves headroom for the OS and other apps.
+    default_threads = max(2, physical_cores - 2)
+
     if args.cores:
         if args.cores.lower() == "max":
-            threads = 12 if "M4" in brand else 10
+            # --cores max: use all physical cores.
+            threads = physical_cores
         else:
-            threads = int(args.cores)
+            # Explicit numeric override.
+            threads = max(1, int(args.cores))
+
     elif args.max:
-        threads = 12 if "M4" in brand else 10
+        # --max: same as --cores max.
+        threads = physical_cores
+
     else:
-        # Preferred description: "All Cores - 2"
-        threads = 10 if "M4" in brand else 8
+        # Default interactive mode.
+        threads = default_threads
 
-    return {"name": brand, "threads": threads, "compute_type": "int8"}
+    # Build a friendly description string.
+    chip_family = (
+        "M4" if is_m4 else
+        "M3" if is_m3 else
+        "M2" if is_m2 else
+        "M1" if is_m1 else
+        "Apple Silicon"
+    )
 
+    friendly_name = f"{chip_family} ({physical_cores} physical cores)"
+
+    return {
+        "name": friendly_name,
+        "threads": threads,
+        "compute_type": "int8"
+    }
+    
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
+# Subtitle timing policy.
 MAX_CHARS_PER_LINE = 42
+MIN_SUBTITLE_DURATION = 0.85
+MAX_SUBTITLE_DURATION = 6.00
+SHORT_CUE_MAX_DURATION = 2.50
+
 LANG_MAP = {
     'en': 'English', 'zh': 'Chinese', 'hi': 'Hindi', 'es': 'Spanish', 'fr': 'French',
     'ar': 'Arabic', 'bn': 'Bengali', 'pt': 'Portuguese', 'ru': 'Russian', 'ur': 'Urdu',
@@ -51,12 +113,25 @@ LANG_MAP = {
 }
 
 def get_colours(use_colour=True):
+    names = [
+        "GREEN", "YELLOW", "RED", "CYAN", "MAGENTA",
+        "WHITE", "GREY", "BLUE", "ORANGE", "RESET"
+    ]
+
     if not use_colour:
-        return {c: "" for c in ["GREEN","YELLOW","RED","CYAN","MAGENTA","WHITE","BLUE","ORANGE","RESET"]}
+        return {name: "" for name in names}
+
     return {
-        "GREEN": "\033[92m", "YELLOW": "\033[93m", "RED": "\033[91m",
-        "CYAN": "\033[96m", "MAGENTA": "\033[95m", "WHITE": "\033[97m",
-        "BLUE": "\033[94m", "ORANGE": "\033[38;5;208m", "RESET": "\033[0m"
+        "GREEN": "\033[92m",
+        "YELLOW": "\033[93m",
+        "RED": "\033[91m",
+        "CYAN": "\033[96m",
+        "MAGENTA": "\033[95m",
+        "WHITE": "\033[97m",
+        "GREY": "\033[38;5;248m",
+        "BLUE": "\033[94m",
+        "ORANGE": "\033[38;5;208m",
+        "RESET": "\033[0m"
     }
 
 def ts(s):
@@ -65,6 +140,34 @@ def ts(s):
     minutes, seconds = divmod(remainder, 60)
     ms = math.floor((seconds % 1) * 1000)
     return f"{int(hours):02}:{int(minutes):02}:{int(seconds):02},{ms:03}"
+
+def get_safe_srt_path(inputfile):
+    """
+    Choose a non-destructive .srt output path.
+
+    First output:
+        movie.srt
+
+    Subsequent outputs:
+        movie_1.srt
+        movie_2.srt
+        movie_3.srt
+    """
+    base_path = os.path.splitext(inputfile)[0]
+    candidate = f"{base_path}.srt"
+
+    if not os.path.exists(candidate):
+        return candidate
+
+    suffix = 1
+
+    while True:
+        candidate = f"{base_path}_{suffix}.srt"
+
+        if not os.path.exists(candidate):
+            return candidate
+
+        suffix += 1
 
 def get_wpm_styled(text, duration, C):
     if duration <= 0: return f"{C['YELLOW']}  0{C['RESET']}"
@@ -76,12 +179,105 @@ def get_wpm_styled(text, duration, C):
     elif wpm > 180: color = C['ORANGE']
     return f"{color}{wpm:>3}{C['RESET']}"
 
+def print_live_whisper_text(text, current_colour, colours, duration):
+    """
+    Print raw Whisper output as a live progress monitor.
+
+    Each Whisper segment becomes one terminal line:
+      % [timestamp] raw text (with alternating colours inside the line)
+    """
+    text = clean_subtitle_text(text)
+
+    if not text:
+        return current_colour
+
+    C = colours
+
+    parts = re.split(
+        r"([.!?。！？]+(?:\s+|$))",
+        text + " "
+    )
+
+    for part in parts:
+        if not part:
+            continue
+
+        print(
+            f"{current_colour}{part}{C['RESET']}",
+            end="",
+            flush=True
+        )
+
+        if re.search(r"[.!?。！？]+", part):
+            if current_colour == C["WHITE"]:
+                current_colour = C["GREY"]
+            else:
+                current_colour = C["WHITE"]
+
+    # End the segment with a newline so the next %/timestamp starts on a new line.
+    print(flush=True)
+    return current_colour
+    
 def clean_subtitle_text(text):
-    """Normalise whitespace without altering the translator's wording."""
+    """
+    Normalise translated text before subtitle segmentation.
+
+    This preserves wording while repairing common machine-translation
+    typography that would otherwise create quote-only subtitle fragments.
+    """
     text = text.replace("\n", " ")
+
+    # Google-style opening/closing quotation marks sometimes arrive as
+    # TeX-style paired backticks: ``quoted speech''.
+    text = text.replace("``", "“")
+    text = text.replace("''", "”")
+
+    # Normalise ordinary Unicode quotation variants.
+    text = text.replace("„", "“")
+    text = text.replace("‟", "“")
+    text = text.replace("‘", "‘")
+    text = text.replace("’", "’")
+
+    # Keep closing quotes attached to the preceding terminal punctuation.
+    text = re.sub(r"([.!?])\s+([”’])", r"\1\2", text)
+
+    # Eliminate isolated punctuation runs created by translation formatting.
     text = re.sub(r"\s+", " ", text)
+
     return text.strip()
 
+def has_subtitle_content(text):
+    """
+    A subtitle must contain speech-like content, not only typography.
+
+    This filters quote-only, full-stop-only and similar residue from a
+    machine translator or sentence-splitting edge case.
+    """
+    return bool(re.search(r"[\w\u3040-\u30ff\u3400-\u9fff]", text))
+
+def repair_orphan_punctuation(lines):
+    """
+    Attach quote-only and punctuation-only fragments to the preceding line.
+
+    It is deliberately conservative: it only touches a fragment that has no
+    letters, digits, CJK characters, or Japanese characters.
+    """
+    repaired = []
+
+    for line in lines:
+        line = line.strip()
+
+        if not line:
+            continue
+
+        if not has_subtitle_content(line):
+            if repaired:
+                repaired[-1] = f"{repaired[-1]}{line}"
+            continue
+
+        repaired.append(line)
+
+    return repaired
 
 def split_balanced_lines(text, max_chars=MAX_CHARS_PER_LINE):
     """
@@ -98,11 +294,32 @@ def split_balanced_lines(text, max_chars=MAX_CHARS_PER_LINE):
         return [text]
 
     # First divide at strong sentence punctuation.
-    sentences = [
-        s.strip()
-        for s in re.split(r"(?<=[.!?。！？])\s*", text)
-        if s.strip()
-    ]
+    sentence_parts = re.split(
+        r"([.!?。！？]+[”’\"']?)(?:\s+|$)",
+        text
+    )
+    
+    sentences = []
+    current = ""
+    
+    for part in sentence_parts:
+        if not part:
+            continue
+    
+        if re.fullmatch(r"[.!?。！？]+[”’\"']?", part):
+            current += part
+            cleaned = current.strip()
+    
+            if cleaned:
+                sentences.append(cleaned)
+    
+            current = ""
+    
+        else:
+            current += part
+    
+    if current.strip():
+        sentences.append(current.strip())
 
     if not sentences:
         sentences = [text]
@@ -168,31 +385,83 @@ def split_balanced_lines(text, max_chars=MAX_CHARS_PER_LINE):
                 lines[-2] = new_previous
                 lines[-1] = new_final
 
-    return [line for line in lines if line.strip()]
+    return repair_orphan_punctuation(lines)
+
+
+
+def subtitle_duration_limit(text):
+    """
+    Return a readable maximum on-screen duration for one subtitle cue.
+
+    Tiny acknowledgements and one-/two-word translations should not hang on
+    screen merely because their source translation group covered a long pause.
+    """
+    text = clean_subtitle_text(text)
+    word_count = len(text.split())
+    char_count = len(text)
+
+    # One short English word or a compact acknowledgement/question.
+    if word_count <= 2 and char_count <= 16:
+        return SHORT_CUE_MAX_DURATION
+
+    return MAX_SUBTITLE_DURATION
 
 
 def allocate_timing(seg_start, seg_end, lines):
     """
-    Allocate a subtitle interval over final lines.
+    Allocate cue timings across a completed translation group.
 
-    Time is distributed by visible character count, with a minimum duration
-    for each line and no overlap.
+    Cues are initially weighted by visible text length, then capped. Any
+    unused time remains a silent subtitle gap rather than extending a tiny
+    subtitle over an unrelated pause.
     """
     if not lines:
         return []
 
-    total_duration = max(0.05, seg_end - seg_start)
+    available_duration = max(0.05, seg_end - seg_start)
     weights = [max(1, len(line)) for line in lines]
     total_weight = sum(weights)
+
+    proposed = [
+        available_duration * weight / total_weight
+        for weight in weights
+    ]
+
+    durations = []
+
+    for line, candidate in zip(lines, proposed):
+        upper_limit = subtitle_duration_limit(line)
+
+        duration = min(candidate, upper_limit)
+
+        # Do not force a long minimum if the source group itself is tiny.
+        duration = min(
+            duration,
+            available_duration
+        )
+
+        # Give readable cues a modest floor where possible.
+        if available_duration >= MIN_SUBTITLE_DURATION:
+            duration = max(
+                MIN_SUBTITLE_DURATION,
+                duration
+            )
+
+        durations.append(duration)
+
+    # If several minimum durations would exceed the source interval, shrink
+    # them proportionally so cues never overlap one another.
+    total_assigned = sum(durations)
+
+    if total_assigned > available_duration:
+        scale = available_duration / total_assigned
+        durations = [cue_duration * scale for cue_duration in durations]
 
     result = []
     current = seg_start
 
-    for index, line in enumerate(lines):
-        if index == len(lines) - 1:
-            end = seg_end
-        else:
-            end = current + total_duration * weights[index] / total_weight
+    for line, cue_duration in zip(lines, durations):
+        end = min(seg_end, current + cue_duration)
 
         result.append((current, end, line))
         current = end
@@ -444,22 +713,57 @@ async def google_worker(
         return output
 
     except Exception as error:
-        error_text = f"[Translation error: {source_text}]"
-
-        return [{
-            "start": start,
-            "end": end,
-            "text": error_text,
-            "source_segments": source_segments,
-        }]
+        print(
+            f"{C['RED']}Translation/subtitle processing failed at "
+            f"[{ts(start).split(',')[0]}]: "
+            f"{type(error).__name__}: {error}"
+            f"{C['RESET']}",
+            file=sys.stderr
+        )
+    
+        return []
         
-def whisper_thread_worker(model, audio_path, lang, queue, loop):
-    # Aggressive silence gap (500ms) to force break lingering lines
-    segments, _ = model.transcribe(audio_path, language=lang, vad_filter=True, 
-                                   vad_parameters=dict(min_speech_duration_ms=250, threshold=0.25, min_silence_duration_ms=500))
-    for seg in segments:
-        loop.call_soon_threadsafe(queue.put_nowait, seg)
-    loop.call_soon_threadsafe(queue.put_nowait, None)
+def whisper_thread_worker(model, audio_path, lang, result_queue):
+    """
+    Run Whisper without involving the asyncio event loop per segment.
+
+    queue.Queue is thread-safe and substantially cheaper here than scheduling
+    one event-loop callback for every Whisper segment.
+    """
+    try:
+        segments, _ = model.transcribe(
+            audio_path,
+            language=lang,
+            beam_size=5,
+            condition_on_previous_text=False,
+            vad_filter=True,
+            vad_parameters=dict(
+                min_speech_duration_ms=250,
+                threshold=0.25,
+                min_silence_duration_ms=500
+            )
+        )
+
+        for seg in segments:
+            result_queue.put(seg)
+
+    except Exception as error:
+        result_queue.put(error)
+
+    finally:
+        result_queue.put(None)
+        
+async def wait_for_whisper_item(result_queue):
+    """
+    Wait for one ordinary queue item without blocking the asyncio loop.
+
+    The short sleep only affects the progress-display coroutine. It does not
+    interrupt or throttle Whisper inference.
+    """
+    while result_queue.empty():
+        await asyncio.sleep(0.05)
+
+    return result_queue.get()
 
 async def process_file(inputfile, index, total, duration, args, colours, specs):
     C = colours
@@ -505,34 +809,71 @@ async def process_file(inputfile, index, total, duration, args, colours, specs):
         model = MODEL_CACHE["instance"]
         mode = "transcribe" if (args.transcribe or det_lang == 'en') else ("bilingual" if args.bilingual else "translate")
         
-        queue = asyncio.Queue()
-        loop = asyncio.get_running_loop()
+        result_queue = Queue()
+        live_colour = C["WHITE"]
         
-        with ThreadPoolExecutor() as executor:
-            executor.submit(
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            whisper_future = executor.submit(
                 whisper_thread_worker,
                 model,
                 temp_wav,
                 det_lang,
-                queue,
-                loop
+                result_queue
             )
         
             raw_whisper_segments = []
             seg_count = 0
         
+            print(
+                f"{C['CYAN']}Initialising Whisper transcription..."
+                f"{C['RESET']}",
+                end="",
+                flush=True
+            )
+        
             while True:
-                seg = await queue.get()
-        
-                if seg is None:
+                item = await wait_for_whisper_item(result_queue)
+            
+                if item is None:
                     break
-        
+            
+                if isinstance(item, Exception):
+                    raise item
+            
+                seg = item
                 seg_count += 1
-        
-                if seg_count == 1:
-                    print(f"{C['CYAN']}VAD Analysis Active...{C['RESET']}")
-        
                 raw_whisper_segments.append(seg)
+            
+                if seg_count == 1:
+                    print(
+                        f"\n{C['CYAN']}VAD Analysis Active"
+                        f"{C['RESET']}"
+                    )
+            
+                if not args.quiet:
+                    percent = (seg.end / duration) * 100 if duration > 0 else 0
+            
+                    # One formatted write per segment; no flush on every fragment.
+                    live_line = (
+                        f"{C['CYAN']}{percent:04.1f}%{C['RESET']} "
+                        f"[{ts(seg.start).split(',')[0]}] "
+                    )
+            
+                    print(
+                        live_line,
+                        end="",
+                        flush=False
+                    )
+            
+                    live_colour = print_live_whisper_text(
+                        seg.text,
+                        live_colour,
+                        colours,
+                        duration
+                    )
+        
+            if mode == "transcribe" and not args.quiet:
+                print()
         
         print(
             f"{C['CYAN']}Voice Detection complete: "
@@ -542,6 +883,8 @@ async def process_file(inputfile, index, total, duration, args, colours, specs):
         # Straight transcription mode:
         # use the RoBERTa pass only where token alignment is dependable.
         if mode == "transcribe":
+            # Straight transcription mode:
+            # use the RoBERTa pass only where token alignment is dependable.
             whisper_map = punctuate_transcription_segments(
                 raw_whisper_segments,
                 det_lang
@@ -551,16 +894,6 @@ async def process_file(inputfile, index, total, duration, args, colours, specs):
                 whisper_map,
                 key=lambda item: item[0]
             )
-        
-            if not args.quiet:
-                for s_start, s_end, s_text in whisper_sorted:
-                    print(
-                        f"{C['CYAN']}{(s_end / duration) * 100:04.1f}%"
-                        f"{C['RESET']} [{ts(s_start).split(',')[0]}] "
-                        f"{get_wpm_styled(s_text, s_end - s_start, C)} "
-                        f"{C['GREEN']}Whisper: {C['RESET']}"
-                        f"{s_text[:75]}"
-                    )
         
             translated_subtitles = []
         
@@ -596,6 +929,12 @@ async def process_file(inputfile, index, total, duration, args, colours, specs):
             translated_subtitles.sort(
                 key=lambda item: item["start"]
             )
+            
+            if not translated_subtitles:
+                raise RuntimeError(
+                    "All translation groups failed. "
+                    "No subtitle file was written."
+                )
         
             # Keep the original Whisper segmentation available for bilingual output.
             whisper_sorted = sorted(
@@ -610,12 +949,32 @@ async def process_file(inputfile, index, total, duration, args, colours, specs):
                 ],
                 key=lambda item: item[0]
             )
-            print(f"{C['CYAN']}Voice Detection complete: {seg_count} segments localized.{C['RESET']}")
-
-        whisper_sorted = sorted(whisper_map, key=lambda x: x[0])
+        
+            # For translation mode, whisper_map is not used for the final SRT,
+            # but we still define it so later code that references it does not crash.
+            whisper_map = None
+            
+            # Keep the original Whisper segmentation available for bilingual output.
+            whisper_sorted = sorted(
+                [
+                    (
+                        seg.start,
+                        seg.end,
+                        clean_subtitle_text(seg.text)
+                    )
+                    for seg in raw_whisper_segments
+                    if clean_subtitle_text(seg.text)
+                ],
+                key=lambda item: item[0]
+            )
         english_word_count = 0
-        base_path = os.path.splitext(inputfile)[0]
-        output_srt = base_path + ".srt"
+        output_srt = get_safe_srt_path(inputfile)
+        
+        print(
+            f"{C['GREEN']}Writing subtitles to: "
+            f"{os.path.basename(output_srt)}"
+            f"{C['RESET']}"
+        )
         
         with open(output_srt, "w", encoding="utf-8") as f:
             if mode == "transcribe":
