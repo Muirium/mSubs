@@ -1028,8 +1028,54 @@ async def process_file(inputfile, index, total, duration, args, colours, specs):
 async def main():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("inputfiles", nargs="*")
-    parser.add_argument("--cores"); parser.add_argument("--force-model"); parser.add_argument("--language")
-    parser.add_argument("--quiet", action="store_true"); parser.add_argument("--no-colour", action="store_true")
+    parser.add_argument("--cores")
+    parser.add_argument("--force-model")
+    parser.add_argument(
+        "-l",
+        "--language",
+        metavar="LANG",
+        help="Force source language, e.g. -l ja or --language fr."
+    )
+    language_aliases = [
+        ("--en", "en", "English"),
+        ("--fr", "fr", "French"),
+        ("--ja", "ja", "Japanese"),
+        ("--zh", "zh", "Chinese"),
+        ("--ko", "ko", "Korean"),
+        ("--ru", "ru", "Russian"),
+        ("--de", "de", "German"),
+        ("--hi", "hi", "Hindi"),
+        ("--es", "es", "Spanish"),
+        ("--pt", "pt", "Portuguese"),
+        ("--it", "it", "Italian"),
+        ("--nl", "nl", "Dutch"),
+        ("--pl", "pl", "Polish"),
+        ("--tr", "tr", "Turkish"),
+        ("--ar", "ar", "Arabic"),
+        ("--vi", "vi", "Vietnamese"),
+        ("--id", "id", "Indonesian"),
+        ("--uk", "uk", "Ukrainian"),
+        ("--sv", "sv", "Swedish"),
+        ("--da", "da", "Danish"),
+        ("--no", "no", "Norwegian"),
+        ("--fi", "fi", "Finnish"),
+        ("--cs", "cs", "Czech"),
+        ("--ro", "ro", "Romanian"),
+        ("--hu", "hu", "Hungarian"),
+        ("--el", "el", "Greek"),
+        ("--he", "he", "Hebrew"),
+        ("--th", "th", "Thai"),
+    ]
+    for flag, code, language_name in language_aliases:
+        parser.add_argument(
+            flag,
+            dest="language",
+            action="store_const",
+            const=code,
+            help=f"Force {language_name} source language ({code})."
+        )
+    parser.add_argument("--quiet", action="store_true")
+    parser.add_argument("--no-colour", action="store_true")
     parser.add_argument("--max", action="store_true")
     parser.add_argument("--transcribe", action="store_true")
     parser.add_argument("--bilingual", action="store_true")
